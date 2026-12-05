@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>反転カメラ</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%;
+    background: #000; color: #eee;
+    font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif;
+  }
+  #stage {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden;
+  }
+  video {
+    width: 100%; height: 100%;
+    object-fit: contain;
+    background: #000;
+  }
+  #message {
+    position: absolute; padding: 1em 1.5em; max-width: 90%;
+    text-align: center; line-height: 1.6;
+    background: rgba(40,40,40,.9); border-radius: 12px;
+  }
+  #message button { margin-top: .8em; }
+  #controls {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    display: flex; flex-wrap: wrap; gap: 8px; justify-content: center;
+    padding: 12px 12px calc(12px + env(safe-area-inset-bottom));
+    background: linear-gradient(transparent, rgba(0,0,0,.75));
+    transition: opacity .3s;
+  }
+  #controls.hidden { opacity: 0; pointer-events: none; }
+  button, select {
+    font: inherit; font-size: 15px;
+    padding: 10px 14px; border-radius: 10px;
+    border: 1px solid #555; background: rgba(30,30,30,.85); color: #eee;
+    cursor: pointer;
+  }
+  button[aria-pressed="true"] {
+    background: #2f6fe0; border-color: #2f6fe0; color: #fff;
+  }
+  select { max-width: 220px; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" autoplay playsinline muted></video>
+  <div id="message">
+    カメラを起動します。<br>ブラウザの確認画面で「許可」を選んでください。
+    <br><button id="startBtn">カメラを起動</button>
+  </div>
+</div>
+
+<div id="controls">
+  <button id="flipBtn" aria-pressed="true">左右反転</button>
+  <button id="invertBtn" aria-pressed="false">色反転</button>
+  <select id="cameraSelect" title="カメラを選ぶ"></select>
+  <button id="snapBtn">静止画を保存</button>
+  <button id="fullBtn">全画面</button>
+  <button id="hideBtn">操作パネルを隠す</button>
+</div>
+
+<script>
+(() => {
+  const video = document.getElementById('video');
+  const message = document.getElementById('message');
+  const startBtn = document.getElementById('startBtn');
+  const flipBtn = document.getElementById('flipBtn');
+  const invertBtn = document.getElementById('invertBtn');
+  const cameraSelect = document.getElementById('cameraSelect');
+  const snapBtn = document.getElementById('snapBtn');
+  const fullBtn = document.getElementById('fullBtn');
+  const hideBtn = document.getElementById('hideBtn');
+  const controls = document.getElementById('controls');
+
+  let stream = null;
+  let flip = true;
+  let invert = false;
+  let currentDeviceId = null;
+
+  // モバイル判定
+  const isMobile = (navigator.userAgentData && typeof navigator.userAgentData.mobile === 'boolean')
+    ? navigator.userAgentData.mobile
+    : /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+
+  // 画面が縦長かどうか
+  function isPortraitScreen() {
+    if (window.matchMedia) return window.matchMedia('(orientation: portrait)').matches;
+    return window.innerHeight > window.innerWidth;
+  }
+
+  // 取得する映像のサイズ指定（モバイルで縦向きなら縦長を要求）
+  function sizeConstraints() {
+    if (isMobile && isPortraitScreen()) {
+      return { width: { ideal: 720 }, height: { ideal: 1280 }, aspectRatio: { ideal: 9 / 16 } };
+    }
+    return { width: { ideal: 1280 }, height: { ideal: 720 }, aspectRatio: { ideal: 16 / 9 } };
+  }
+
+  function applyEffects() {
+    video.style.transform = flip ? 'scaleX(-1)' : 'none';
+    video.style.filter = invert ? 'invert(1)' : 'none';
+    flipBtn.setAttribute('aria-pressed', String(flip));
+    invertBtn.setAttribute('aria-pressed', String(invert));
+  }
+
+  function showMessage(html) {
+    message.innerHTML = html;
+    message.style.display = '';
+  }
+
+  function stopStream() {
+    if (stream) {
+      stream.getTracks().forEach(t => t.stop());
+      stream = null;
+    }
+  }
+
+  async function listCameras(currentId) {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cams = devices.filter(d => d.kind === 'videoinput');
+      cameraSelect.innerHTML = '';
+      cams.forEach((d, i) => {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        opt.textContent = d.label || `カメラ ${i + 1}`;
+        if (d.deviceId === currentId) opt.selected = true;
+        cameraSelect.appendChild(opt);
+      });
+      cameraSelect.style.display = cams.length > 1 ? '' : 'none';
+    } catch (e) {
+      cameraSelect.style.display = 'none';
+    }
+  }
+
+  async function startCamera(deviceId) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showMessage('このブラウザではカメラを使えません。<br>Chrome・Edge・Firefox・Safari の最新版でお試しください。');
+      return;
+    }
+    stopStream();
+    const size = sizeConstraints();
+    const constraints = {
+      audio: false,
+      video: deviceId
+        ? Object.assign({ deviceId: { exact: deviceId } }, size)
+        : Object.assign({ facingMode: { ideal: 'environment' } }, size)
+    };
+    try {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+      } catch (e) {
+        // サイズ指定が原因で失敗した場合は、サイズ指定なしで再試行
+        if (e && e.name === 'OverconstrainedError') {
+          const v = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: 'environment' } };
+          stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: v });
+        } else {
+          throw e;
+        }
+      }
+      video.srcObject = stream;
+      await video.play().catch(() => {});
+      message.style.display = 'none';
+      const track = stream.getVideoTracks()[0];
+      const settings = track.getSettings ? track.getSettings() : {};
+      currentDeviceId = settings.deviceId || deviceId || null;
+      await listCameras(currentDeviceId);
+    } catch (e) {
+      let reason = e && e.name === 'NotAllowedError'
+        ? 'カメラの使用が許可されませんでした。ブラウザの設定でカメラを許可してから再度お試しください。'
+        : e && e.name === 'NotFoundError'
+        ? 'カメラが見つかりませんでした。'
+        : e && e.name === 'NotReadableError'
+        ? 'カメラが他のアプリで使用中の可能性があります。'
+        : 'カメラを起動できませんでした（' + (e && e.name ? e.name : e) + '）。';
+      showMessage(reason + '<br><button id="retryBtn">もう一度試す</button>');
+      document.getElementById('retryBtn').onclick = () => startCamera();
+    }
+  }
+
+  function snapshot() {
+    if (!stream || !video.videoWidth) return;
+    const w = video.videoWidth, h = video.videoHeight;
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (flip) { ctx.translate(w, 0); ctx.scale(-1, 1); }
+    ctx.drawImage(video, 0, 0, w, h);
+    if (invert) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      const img = ctx.getImageData(0, 0, w, h);
+      const d = img.data;
+      for (let i = 0; i < d.length; i += 4) {
+        d[i] = 255 - d[i];
+        d[i + 1] = 255 - d[i + 1];
+        d[i + 2] = 255 - d[i + 2];
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+    const a = document.createElement('a');
+    const t = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    a.download = `camera_${t.getFullYear()}${pad(t.getMonth()+1)}${pad(t.getDate())}_${pad(t.getHours())}${pad(t.getMinutes())}${pad(t.getSeconds())}.png`;
+    a.href = canvas.toDataURL('image/png');
+    a.click();
+  }
+
+  function toggleFullscreen() {
+    const el = document.documentElement;
+    if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+      (el.requestFullscreen || el.webkitRequestFullscreen || (() => {})).call(el);
+    } else {
+      (document.exitFullscreen || document.webkitExitFullscreen || (() => {})).call(document);
+    }
+  }
+
+  flipBtn.onclick = () => { flip = !flip; applyEffects(); };
+  invertBtn.onclick = () => { invert = !invert; applyEffects(); };
+  cameraSelect.onchange = () => startCamera(cameraSelect.value);
+  snapBtn.onclick = snapshot;
+  fullBtn.onclick = toggleFullscreen;
+  hideBtn.onclick = (e) => { e.stopPropagation(); controls.classList.add('hidden'); };
+  document.getElementById('stage').addEventListener('click', () => controls.classList.remove('hidden'));
+  startBtn.onclick = () => startCamera();
+
+  // キーボード操作: F=左右反転, I=色反転, S=保存
+  document.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'SELECT') return;
+    const k = e.key.toLowerCase();
+    if (k === 'f') flipBtn.click();
+    else if (k === 'i') invertBtn.click();
+    else if (k === 's') snapshot();
+  });
+
+  // モバイルで端末の向きが変わったら、映像の縦横が画面と合っていなければ取り直す
+  if (isMobile) {
+    let timer = null;
+    let lastPortrait = isPortraitScreen();
+    const onRotate = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const nowPortrait = isPortraitScreen();
+        if (nowPortrait === lastPortrait) return; // アドレスバーの出入りなど、向きが変わらないリサイズは無視
+        lastPortrait = nowPortrait;
+        if (!stream || !video.videoWidth) return;
+        const streamPortrait = video.videoHeight > video.videoWidth;
+        if (streamPortrait !== isPortraitScreen()) startCamera(currentDeviceId);
+      }, 400);
+    };
+    window.addEventListener('orientationchange', onRotate);
+    window.addEventListener('resize', onRotate);
+  }
+
+  applyEffects();
+  startCamera();
+})();
+</script>
+</body>
+</html>
