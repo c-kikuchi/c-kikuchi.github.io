@@ -105,27 +105,74 @@
   }
 
 
-  // 実際に届く映像のサイズを測る（getSettings の値は回転前のことがあるため、映像から測る）
-  function measure(s) {
+  // 表示中の映像のサイズを測る。サイズが変わるのを少し待ってから読む
+  // （getSettings の値は回転前のことがあるため、映像そのものから測る）
+  function measure(timeout = 1200) {
     return new Promise((resolve) => {
-      const v = document.createElement('video');
-      v.muted = true; v.playsInline = true; v.setAttribute('playsinline', '');
       let done = false;
       const finish = () => {
         if (done) return; done = true;
-        let w = v.videoWidth, h = v.videoHeight;
-        if (!w || !h) {
-          const st = s.getVideoTracks()[0].getSettings ? s.getVideoTracks()[0].getSettings() : {};
+        video.removeEventListener('resize', onResize);
+        let w = video.videoWidth, h = video.videoHeight;
+        if ((!w || !h) && stream) {
+          const tr = stream.getVideoTracks()[0];
+          const st = tr && tr.getSettings ? tr.getSettings() : {};
           w = st.width || 0; h = st.height || 0;
         }
-        v.srcObject = null;
         resolve({ w, h });
       };
-      v.onloadedmetadata = () => setTimeout(finish, 150);
-      v.srcObject = s;
-      v.play().catch(() => {});
-      setTimeout(finish, 3000);
+      const onResize = () => setTimeout(finish, 150);
+      video.addEventListener('resize', onResize);
+      setTimeout(finish, timeout);
     });
+  }
+
+  // 開いているカメラに指定を当て直して、画面の向きに合う映像を探す（カメラは開き直さない）
+  let fitting = false;
+  async function fitOrientation() {
+    if (!stream || fitting) return;
+    fitting = true;
+    try {
+      const track = stream.getVideoTracks()[0];
+      const wantPortrait = isMobile && isPortraitScreen();
+      const ok = (d) => d.w && d.h && ((d.h > d.w) === wantPortrait);
+
+      let dim = await measure(video.videoWidth ? 300 : 2000);
+      if (!isMobile || ok(dim) || !track.applyConstraints) return;
+
+      // 試す順番。縦長が欲しい場合、ブラウザによって効く指定が違うため複数試す
+      const candidates = wantPortrait
+        ? [
+            { width: { ideal: 720 }, height: { ideal: 1280 } },
+            { width: { exact: 1080 }, height: { exact: 1920 } },
+            { width: { exact: 720 }, height: { exact: 1280 } },
+            { width: { exact: 960 }, height: { exact: 1280 } },
+            { width: { exact: 720 }, height: { exact: 960 } },
+            { width: { exact: 540 }, height: { exact: 960 } },
+            { width: { exact: 480 }, height: { exact: 640 } }
+          ]
+        : [
+            { width: { ideal: 1280 }, height: { ideal: 720 } },
+            { width: { exact: 1920 }, height: { exact: 1080 } },
+            { width: { exact: 1280 }, height: { exact: 720 } },
+            { width: { exact: 640 }, height: { exact: 480 } }
+          ];
+      for (const size of candidates) {
+        try {
+          await track.applyConstraints(size);
+        } catch (e) {
+          continue;  // この指定には対応していない
+        }
+        dim = await measure();
+        if (ok(dim)) return;
+      }
+      // 合う映像が得られなかった場合は、最初の指定に戻して切り抜き表示に任せる
+      try { await track.applyConstraints({ width: { ideal: 1280 }, height: { ideal: 720 } }); } catch (e) {}
+      await measure();
+    } finally {
+      fitting = false;
+      updateFit();
+    }
   }
 
   // 表示方法: 'contain'（全体を表示）か 'cover'（画面に合わせて切り抜き）
@@ -187,48 +234,20 @@
     }
     stopStream();
     const base = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: 'environment' } };
-    const wantPortrait = isMobile && isPortraitScreen();
-
-    // 試す指定の順番。縦長が欲しい場合は複数の指定を順に試し、縦長が得られたらそこで止める
-    const candidates = wantPortrait
-      ? [
-          { width: { ideal: 1280 }, height: { ideal: 720 } },  // 端末側で縦横を入れ替えるブラウザ向け
-          { width: { ideal: 720 }, height: { ideal: 1280 } },
-          { aspectRatio: { exact: 9 / 16 } },
-          { width: { exact: 720 }, height: { exact: 1280 } },
-          { width: { exact: 480 }, height: { exact: 640 } },
-          {}
-        ]
-      : [ { width: { ideal: 1280 }, height: { ideal: 720 } }, {} ];
-
     try {
-      let best = null;
-      let lastError = null;
-      for (const size of candidates) {
-        let s;
-        try {
-          s = await navigator.mediaDevices.getUserMedia({ audio: false, video: Object.assign({}, base, size) });
-        } catch (e) {
-          if (e && (e.name === 'OverconstrainedError' || e.name === 'ConstraintNotSatisfiedError' || e.name === 'TypeError')) {
-            lastError = e;
-            continue;
-          }
+      // カメラを開くのは1回だけ（Firefox は開くたびに許可ダイアログを出すため）
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: Object.assign({}, base, { width: { ideal: 1280 }, height: { ideal: 720 } })
+        });
+      } catch (e) {
+        if (e && e.name === 'OverconstrainedError') {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: base });
+        } else {
           throw e;
         }
-        const dim = await measure(s);
-        if (!wantPortrait || dim.h > dim.w) { best = s; break; }
-        // 縦長でなかったので閉じて次の指定を試す（同じカメラを続けて開くため）
-        s.getTracks().forEach(t => t.stop());
       }
-      if (!best) {
-        // 縦長は得られなかったので、指定なしで開き直す
-        try {
-          best = await navigator.mediaDevices.getUserMedia({ audio: false, video: base });
-        } catch (e) {
-          throw lastError || e;
-        }
-      }
-      stream = best;
       video.srcObject = stream;
       await video.play().catch(() => {});
       message.style.display = 'none';
@@ -236,7 +255,7 @@
       const settings = track.getSettings ? track.getSettings() : {};
       currentDeviceId = settings.deviceId || deviceId || null;
       await listCameras(currentDeviceId);
-      updateFit();
+      await fitOrientation();
     } catch (e) {
       let reason = e && e.name === 'NotAllowedError'
         ? 'カメラの使用が許可されませんでした。ブラウザの設定でカメラを許可してから再度お試しください。'
@@ -327,7 +346,7 @@
         updateFit();
         if (!stream || !video.videoWidth) return;
         const streamPortrait = video.videoHeight > video.videoWidth;
-        if (streamPortrait !== isPortraitScreen()) startCamera(currentDeviceId);
+        if (streamPortrait !== isPortraitScreen()) fitOrientation();
       }, 400);
     };
     window.addEventListener('orientationchange', onRotate);
