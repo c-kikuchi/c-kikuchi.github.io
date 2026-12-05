@@ -135,39 +135,25 @@
     try {
       const track = stream.getVideoTracks()[0];
       const wantPortrait = isMobile && isPortraitScreen();
-      const ok = (d) => d.w && d.h && ((d.h > d.w) === wantPortrait);
+      // 縦向きの画面なら、正方形以上に縦長であればよしとする
+      const ok = (d) => d.w && d.h && (wantPortrait ? d.h >= d.w : d.w > d.h);
 
-      let dim = await measure(video.videoWidth ? 300 : 2000);
+      const dim = await measure(video.videoWidth ? 300 : 2000);
       if (!isMobile || ok(dim) || !track.applyConstraints) return;
 
-      // 試す順番。縦長が欲しい場合、ブラウザによって効く指定が違うため複数試す
-      const candidates = wantPortrait
-        ? [
-            { width: { ideal: 720 }, height: { ideal: 1280 } },
-            { width: { exact: 1080 }, height: { exact: 1920 } },
-            { width: { exact: 720 }, height: { exact: 1280 } },
-            { width: { exact: 960 }, height: { exact: 1280 } },
-            { width: { exact: 720 }, height: { exact: 960 } },
-            { width: { exact: 540 }, height: { exact: 960 } },
-            { width: { exact: 480 }, height: { exact: 640 } }
-          ]
-        : [
-            { width: { ideal: 1280 }, height: { ideal: 720 } },
-            { width: { exact: 1920 }, height: { exact: 1080 } },
-            { width: { exact: 1280 }, height: { exact: 720 } },
-            { width: { exact: 640 }, height: { exact: 480 } }
-          ];
-      for (const size of candidates) {
+      // 縦横の長い方を 720 以上にし、理想は 720×1280（横向きなら 1280×720）とする
+      const size = wantPortrait
+        ? { width: { ideal: 720 }, height: { min: 720, ideal: 1280 } }
+        : { width: { min: 720, ideal: 1280 }, height: { ideal: 720 } };
+      try {
+        await track.applyConstraints(size);
+      } catch (e) {
+        // min を満たせないカメラでは、ideal だけで当て直す
         try {
-          await track.applyConstraints(size);
-        } catch (e) {
-          continue;  // この指定には対応していない
-        }
-        dim = await measure();
-        if (ok(dim)) return;
+          await track.applyConstraints({ width: { ideal: size.width.ideal }, height: { ideal: size.height.ideal } });
+        } catch (e2) {}
       }
-      // 合う映像が得られなかった場合は、最初の指定に戻して切り抜き表示に任せる
-      try { await track.applyConstraints({ width: { ideal: 1280 }, height: { ideal: 720 } }); } catch (e) {}
+      // それでも向きが合わない場合は、切り抜き表示（effectiveFit）で画面に合わせる
       await measure();
     } finally {
       fitting = false;
