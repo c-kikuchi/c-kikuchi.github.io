@@ -27,6 +27,12 @@
     background: rgba(40,40,40,.9); border-radius: 12px;
   }
   #message button { margin-top: .8em; }
+  #info {
+    position: absolute; top: calc(8px + env(safe-area-inset-top)); right: 8px;
+    font-size: 12px; padding: 2px 6px; border-radius: 6px;
+    background: rgba(0,0,0,.5); color: #ccc;
+  }
+  #info:empty { display: none; }
   #controls {
     position: fixed; left: 0; right: 0; bottom: 0;
     display: flex; flex-wrap: wrap; gap: 8px; justify-content: center;
@@ -50,6 +56,7 @@
 <body>
 <div id="stage">
   <video id="video" autoplay playsinline muted></video>
+  <div id="info"></div>
   <div id="message">
     カメラを起動します。<br>ブラウザの確認画面で「許可」を選んでください。
     <br><button id="startBtn">カメラを起動</button>
@@ -60,6 +67,7 @@
   <button id="flipBtn" aria-pressed="true">左右反転</button>
   <button id="invertBtn" aria-pressed="false">色反転</button>
   <select id="cameraSelect" title="カメラを選ぶ"></select>
+  <button id="fitBtn" aria-pressed="false">画面に合わせて切り抜き</button>
   <button id="snapBtn">静止画を保存</button>
   <button id="fullBtn">全画面</button>
   <button id="hideBtn">操作パネルを隠す</button>
@@ -77,6 +85,8 @@
   const fullBtn = document.getElementById('fullBtn');
   const hideBtn = document.getElementById('hideBtn');
   const controls = document.getElementById('controls');
+  const fitBtn = document.getElementById('fitBtn');
+  const info = document.getElementById('info');
 
   let stream = null;
   let flip = true;
@@ -94,12 +104,43 @@
     return window.innerHeight > window.innerWidth;
   }
 
-  // 取得する映像のサイズ指定（モバイルで縦向きなら縦長を要求）
-  function sizeConstraints() {
-    if (isMobile && isPortraitScreen()) {
-      return { width: { ideal: 720 }, height: { ideal: 1280 }, aspectRatio: { ideal: 9 / 16 } };
-    }
-    return { width: { ideal: 1280 }, height: { ideal: 720 }, aspectRatio: { ideal: 16 / 9 } };
+
+  // 実際に届く映像のサイズを測る（getSettings の値は回転前のことがあるため、映像から測る）
+  function measure(s) {
+    return new Promise((resolve) => {
+      const v = document.createElement('video');
+      v.muted = true; v.playsInline = true; v.setAttribute('playsinline', '');
+      let done = false;
+      const finish = () => {
+        if (done) return; done = true;
+        let w = v.videoWidth, h = v.videoHeight;
+        if (!w || !h) {
+          const st = s.getVideoTracks()[0].getSettings ? s.getVideoTracks()[0].getSettings() : {};
+          w = st.width || 0; h = st.height || 0;
+        }
+        v.srcObject = null;
+        resolve({ w, h });
+      };
+      v.onloadedmetadata = () => setTimeout(finish, 150);
+      v.srcObject = s;
+      v.play().catch(() => {});
+      setTimeout(finish, 3000);
+    });
+  }
+
+  // 表示方法: 'contain'（全体を表示）か 'cover'（画面に合わせて切り抜き）
+  let fitMode = 'auto';  // auto のときは、モバイルで映像と画面の縦横が違えば切り抜く
+  function effectiveFit() {
+    if (fitMode !== 'auto') return fitMode;
+    if (!isMobile || !video.videoWidth) return 'contain';
+    const streamPortrait = video.videoHeight > video.videoWidth;
+    return streamPortrait === isPortraitScreen() ? 'contain' : 'cover';
+  }
+  function updateFit() {
+    const fit = effectiveFit();
+    video.style.objectFit = fit;
+    fitBtn.setAttribute('aria-pressed', String(fit === 'cover'));
+    info.textContent = video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : '';
   }
 
   function applyEffects() {
@@ -145,25 +186,49 @@
       return;
     }
     stopStream();
-    const size = sizeConstraints();
-    const constraints = {
-      audio: false,
-      video: deviceId
-        ? Object.assign({ deviceId: { exact: deviceId } }, size)
-        : Object.assign({ facingMode: { ideal: 'environment' } }, size)
-    };
+    const base = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: 'environment' } };
+    const wantPortrait = isMobile && isPortraitScreen();
+
+    // 試す指定の順番。縦長が欲しい場合は複数の指定を順に試し、縦長が得られたらそこで止める
+    const candidates = wantPortrait
+      ? [
+          { width: { ideal: 1280 }, height: { ideal: 720 } },  // 端末側で縦横を入れ替えるブラウザ向け
+          { width: { ideal: 720 }, height: { ideal: 1280 } },
+          { aspectRatio: { exact: 9 / 16 } },
+          { width: { exact: 720 }, height: { exact: 1280 } },
+          { width: { exact: 480 }, height: { exact: 640 } },
+          {}
+        ]
+      : [ { width: { ideal: 1280 }, height: { ideal: 720 } }, {} ];
+
     try {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia(constraints);
-      } catch (e) {
-        // サイズ指定が原因で失敗した場合は、サイズ指定なしで再試行
-        if (e && e.name === 'OverconstrainedError') {
-          const v = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: 'environment' } };
-          stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: v });
-        } else {
+      let best = null;
+      let lastError = null;
+      for (const size of candidates) {
+        let s;
+        try {
+          s = await navigator.mediaDevices.getUserMedia({ audio: false, video: Object.assign({}, base, size) });
+        } catch (e) {
+          if (e && (e.name === 'OverconstrainedError' || e.name === 'ConstraintNotSatisfiedError' || e.name === 'TypeError')) {
+            lastError = e;
+            continue;
+          }
           throw e;
         }
+        const dim = await measure(s);
+        if (!wantPortrait || dim.h > dim.w) { best = s; break; }
+        // 縦長でなかったので閉じて次の指定を試す（同じカメラを続けて開くため）
+        s.getTracks().forEach(t => t.stop());
       }
+      if (!best) {
+        // 縦長は得られなかったので、指定なしで開き直す
+        try {
+          best = await navigator.mediaDevices.getUserMedia({ audio: false, video: base });
+        } catch (e) {
+          throw lastError || e;
+        }
+      }
+      stream = best;
       video.srcObject = stream;
       await video.play().catch(() => {});
       message.style.display = 'none';
@@ -171,6 +236,7 @@
       const settings = track.getSettings ? track.getSettings() : {};
       currentDeviceId = settings.deviceId || deviceId || null;
       await listCameras(currentDeviceId);
+      updateFit();
     } catch (e) {
       let reason = e && e.name === 'NotAllowedError'
         ? 'カメラの使用が許可されませんでした。ブラウザの設定でカメラを許可してから再度お試しください。'
@@ -186,12 +252,19 @@
 
   function snapshot() {
     if (!stream || !video.videoWidth) return;
-    const w = video.videoWidth, h = video.videoHeight;
+    const vw = video.videoWidth, vh = video.videoHeight;
+    // 切り抜き表示のときは、画面に見えている範囲だけを保存する
+    let sx = 0, sy = 0, w = vw, h = vh;
+    if (effectiveFit() === 'cover') {
+      const screenRatio = video.clientWidth / video.clientHeight;
+      if (vw / vh > screenRatio) { w = Math.round(vh * screenRatio); sx = Math.round((vw - w) / 2); }
+      else { h = Math.round(vw / screenRatio); sy = Math.round((vh - h) / 2); }
+    }
     const canvas = document.createElement('canvas');
     canvas.width = w; canvas.height = h;
     const ctx = canvas.getContext('2d');
     if (flip) { ctx.translate(w, 0); ctx.scale(-1, 1); }
-    ctx.drawImage(video, 0, 0, w, h);
+    ctx.drawImage(video, sx, sy, w, h, 0, 0, w, h);
     if (invert) {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       const img = ctx.getImageData(0, 0, w, h);
@@ -224,6 +297,9 @@
   invertBtn.onclick = () => { invert = !invert; applyEffects(); };
   cameraSelect.onchange = () => startCamera(cameraSelect.value);
   snapBtn.onclick = snapshot;
+  fitBtn.onclick = () => { fitMode = effectiveFit() === 'cover' ? 'contain' : 'cover'; updateFit(); };
+  video.addEventListener('resize', updateFit);       // 映像サイズが変わったとき
+  video.addEventListener('loadedmetadata', updateFit);
   fullBtn.onclick = toggleFullscreen;
   hideBtn.onclick = (e) => { e.stopPropagation(); controls.classList.add('hidden'); };
   document.getElementById('stage').addEventListener('click', () => controls.classList.remove('hidden'));
@@ -248,6 +324,7 @@
         const nowPortrait = isPortraitScreen();
         if (nowPortrait === lastPortrait) return; // アドレスバーの出入りなど、向きが変わらないリサイズは無視
         lastPortrait = nowPortrait;
+        updateFit();
         if (!stream || !video.videoWidth) return;
         const streamPortrait = video.videoHeight > video.videoWidth;
         if (streamPortrait !== isPortraitScreen()) startCamera(currentDeviceId);
